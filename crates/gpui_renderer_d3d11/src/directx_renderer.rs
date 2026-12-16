@@ -14,7 +14,7 @@ use gpui::{
     Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
-#[cfg(any(test, feature = "headless-renderer"))]
+// Unconditional unlike upstream: partial-redraw verification reads back in normal builds.
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
 };
@@ -29,8 +29,9 @@ use windows::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
                 D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
                 D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
-                D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
+                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BOX,
+                D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL,
+                D3D11_COLOR_WRITE_ENABLE_ALPHA,
                 D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
                 D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
@@ -54,7 +55,8 @@ use windows::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
                 },
-                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
+                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_PRESENT_PARAMETERS,
+                DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
                 IDXGISwapChain1,
@@ -109,6 +111,11 @@ pub struct D3D11Renderer {
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
 
+    partial_history: crate::partial_redraw::History,
+    retained_generation: Option<u64>,
+    retained_background: Option<WindowBackgroundAppearance>,
+    direct_frames: u32,
+
     width: u32,
     height: u32,
 
@@ -142,6 +149,11 @@ struct DirectXResources {
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
+
+    // Full copy of the last frame, so partial redraws only touch damaged rects.
+    retained: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
+    rasterizer: ID3D11RasterizerState,
+    scissor_rasterizer: ID3D11RasterizerState,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
@@ -298,6 +310,10 @@ impl D3D11Renderer {
             direct_composition,
             font_rendering_params,
             invalidate_devices,
+            partial_history: crate::partial_redraw::History::new(BUFFER_COUNT),
+            retained_generation: None,
+            retained_background: None,
+            direct_frames: 0,
             width: 1,
             height: 1,
             skip_draws: false,
@@ -340,6 +356,13 @@ impl D3D11Renderer {
     }
 
     fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+        self.bind_frame(Some(clear_color), depth_scale)
+    }
+
+    /// Binds the current render target and depth stencil, uploads the global
+    /// parameters, and optionally clears both. `None` clears nothing: partial
+    /// redraw clears only the damaged rectangles itself.
+    fn bind_frame(&self, clear_color: Option<&[f32; 4]>, depth_scale: f32) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -366,22 +389,24 @@ impl D3D11Renderer {
             }],
         )?;
         unsafe {
-            device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
-                    .as_ref()
-                    .context("missing render target view")?,
-                clear_color,
-            );
-            device_context.ClearDepthStencilView(
-                resources
-                    .depth_stencil_view
-                    .as_ref()
-                    .context("missing depth stencil view")?,
-                D3D11_CLEAR_DEPTH.0,
-                0.0,
-                0,
-            );
+            if let Some(clear_color) = clear_color {
+                device_context.ClearRenderTargetView(
+                    resources
+                        .render_target_view
+                        .as_ref()
+                        .context("missing render target view")?,
+                    clear_color,
+                );
+                device_context.ClearDepthStencilView(
+                    resources
+                        .depth_stencil_view
+                        .as_ref()
+                        .context("missing depth stencil view")?,
+                    D3D11_CLEAR_DEPTH.0,
+                    0.0,
+                    0,
+                );
+            }
             device_context.OMSetRenderTargets(
                 Some(slice::from_ref(&resources.render_target_view)),
                 resources.depth_stencil_view.as_ref(),
@@ -474,6 +499,7 @@ impl D3D11Renderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        self.forget_retained();
         self.skip_draws = true;
         Ok(())
     }
@@ -489,8 +515,411 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        if !scene.has_animation_slots() || !gpui::partial_redraw::enabled() {
+            return self.draw_direct(scene, background_appearance);
+        }
+        self.direct_frames = 0;
+        match self.partial_rects(scene, background_appearance) {
+            Ok(rects) => self.draw_partial(scene, background_appearance, rects),
+            Err(reason) => {
+                gpui::partial_redraw::count_full(reason);
+                self.draw_retained(scene, background_appearance)
+            }
+        }
+    }
+
+    /// Draws the whole scene into the swap chain and keeps no retained copy.
+    fn draw_direct(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> Result<()> {
+        self.retained_generation = None;
+        self.partial_history.push_full();
+        self.direct_frames = self.direct_frames.saturating_add(1);
+        if self.direct_frames > crate::partial_redraw::IDLE_RELEASE_FRAMES {
+            if let Some(resources) = self.resources.as_mut() {
+                resources.retained = None;
+            }
+        }
         self.render(scene, clear_color(background_appearance))?;
         self.present()
+    }
+
+    fn forget_retained(&mut self) {
+        self.retained_generation = None;
+        self.retained_background = None;
+        self.partial_history.clear();
+    }
+
+    /// The full-frame copy of the previous frame, created on first use.
+    fn ensure_retained(&mut self) -> Result<(ID3D11Texture2D, ID3D11RenderTargetView)> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        if let Some(retained) = resources.retained.as_ref() {
+            return Ok(retained.clone());
+        }
+        let texture = create_retained_texture(
+            &devices.device,
+            resources.viewport.Width as u32,
+            resources.viewport.Height as u32,
+        )?;
+        let mut view = None;
+        unsafe {
+            devices
+                .device
+                .CreateRenderTargetView(&texture, None, Some(&mut view))?
+        };
+        let retained = (texture, view.context("retained render target view")?);
+        resources.retained = Some(retained.clone());
+        Ok(retained)
+    }
+
+    /// Runs `f` with `texture`/`view` bound as the render target, restoring the
+    /// swap chain target afterwards. Named distinctly from the `with_target`
+    /// constructor above (no overloading in Rust).
+    fn with_render_target<R>(
+        &mut self,
+        texture: ID3D11Texture2D,
+        view: ID3D11RenderTargetView,
+        f: impl FnOnce(&mut Self) -> Result<R>,
+    ) -> Result<R> {
+        let (swap_texture, swap_view) = {
+            let resources = self.resources.as_mut().context("resources missing")?;
+            (
+                resources.render_target.replace(texture),
+                resources.render_target_view.replace(view),
+            )
+        };
+        let result = f(self);
+        if let Some(resources) = self.resources.as_mut() {
+            resources.render_target = swap_texture;
+            resources.render_target_view = swap_view;
+        }
+        result
+    }
+
+    /// Draws the whole scene into the retained buffer, copies it to the swap
+    /// chain and presents. Used when a partial frame cannot be drawn (no damage,
+    /// stale generation, dependency or area limits).
+    fn draw_retained(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> Result<()> {
+        let (texture, view) = self.ensure_retained()?;
+        self.retained_generation = None;
+        self.with_render_target(texture, view, |this| this.render(scene, clear_color(background_appearance)))?;
+        self.copy_to_swap_chain(crate::partial_redraw::CopyPlan::Full)?;
+        self.partial_history.push_full();
+        self.retained_generation = Some(scene.generation);
+        self.retained_background = Some(background_appearance);
+        gpui::frame_log::mark("gpu_done");
+        let result = self.present();
+        gpui::frame_log::mark("present_done");
+        result
+    }
+
+    /// Whole-pixel rectangles to redraw, or the reason a full frame is needed.
+    fn partial_rects(
+        &self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> std::result::Result<Vec<crate::partial_redraw::Rect>, gpui::partial_redraw::FullReason> {
+        use gpui::partial_redraw::FullReason;
+        if scene.damage.is_empty() {
+            return Err(FullReason::NoDamage);
+        }
+        if self.retained_generation != Some(scene.generation) {
+            return Err(FullReason::Generation);
+        }
+        let Some(resources) = self.resources.as_ref() else {
+            return Err(FullReason::Retained);
+        };
+        if resources.retained.is_none()
+            || self.retained_background != Some(background_appearance)
+            || self.width != resources.viewport.Width as u32
+            || self.height != resources.viewport.Height as u32
+        {
+            return Err(FullReason::Retained);
+        }
+        let (width, height) = (resources.viewport.Width, resources.viewport.Height);
+        let rects = crate::partial_redraw::pixel_rects(&scene.damage, width as u32, height as u32);
+        if rects.is_empty()
+            || rects.len() > crate::partial_redraw::MAX_RECTS
+            || crate::partial_redraw::area(&rects) * 4 > (width as u64) * (height as u64)
+        {
+            return Err(FullReason::Area);
+        }
+        Ok(rects)
+    }
+
+    fn draw_partial(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+        rects: Vec<crate::partial_redraw::Rect>,
+    ) -> Result<()> {
+        let (texture, view) = self.ensure_retained()?;
+        let clear = match background_appearance {
+            WindowBackgroundAppearance::Opaque => [1.0f32; 4],
+            _ => [0.0f32; 4],
+        };
+        self.with_render_target(texture, view.clone(), |this| this.render_rects(scene, &view, clear, &rects))?;
+        let plan = self.partial_history.copy_plan(&rects);
+        self.copy_to_swap_chain(plan)?;
+        self.partial_history.push_rects(rects.clone());
+        gpui::partial_redraw::count_partial(crate::partial_redraw::area(&rects));
+        if gpui::partial_redraw::verifying() {
+            self.verify_partial(scene, background_appearance).log_err();
+        }
+        gpui::frame_log::mark("gpu_done");
+        let result = self.present_rects(&rects);
+        gpui::frame_log::mark("present_done");
+        result
+    }
+
+    /// Clears and redraws only `rects` in the currently bound (retained) target.
+    /// Depth is cleared for the whole buffer — it is scratch — and the scissor
+    /// keeps every draw inside the rectangles, so pixels outside them are
+    /// untouched and pixels inside match a full frame exactly.
+    fn render_rects(
+        &mut self,
+        scene: &Scene,
+        view: &ID3D11RenderTargetView,
+        clear: [f32; 4],
+        rects: &[crate::partial_redraw::Rect],
+    ) -> Result<()> {
+        let depth_scale = quad_depth_scale(scene.quads.len());
+        self.bind_frame(None, depth_scale)?;
+        self.upload_scene_buffers(scene)?;
+
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let regions: Vec<windows::Win32::Foundation::RECT> = rects
+            .iter()
+            .map(|r| windows::Win32::Foundation::RECT {
+                left: r[0] as i32,
+                top: r[1] as i32,
+                right: r[2] as i32,
+                bottom: r[3] as i32,
+            })
+            .collect();
+        unsafe {
+            let context1: ID3D11DeviceContext1 = devices.device_context.cast()?;
+            context1.ClearView(view, &clear, Some(&regions));
+            devices.device_context.ClearDepthStencilView(
+                self.resources
+                    .as_ref()
+                    .context("resources missing")?
+                    .depth_stencil_view
+                    .as_ref()
+                    .context("missing depth stencil view")?,
+                D3D11_CLEAR_DEPTH.0,
+                0.0,
+                0,
+            );
+        }
+        {
+            let resources = self.resources.as_ref().context("resources missing")?;
+            unsafe { devices.device_context.RSSetState(&resources.scissor_rasterizer) };
+        }
+
+        let result = (|| -> Result<()> {
+            for rect in rects {
+                // The opaque-quad pass runs before every batch, as in a full frame.
+                if !scene.quads.is_empty() {
+                    self.draw_opaque_quads(scene.quads.len())?;
+                }
+                let scissor = windows::Win32::Foundation::RECT {
+                    left: rect[0] as i32,
+                    top: rect[1] as i32,
+                    right: rect[2] as i32,
+                    bottom: rect[3] as i32,
+                };
+                let devices = self.devices.as_ref().context("devices missing")?;
+                unsafe { devices.device_context.RSSetScissorRects(Some(&[scissor])) };
+
+                let mut quad_cursor: u32 = 0;
+                let mut path_tile_cursor = 0;
+                for batch in scene.batches() {
+                    if crate::partial_redraw::batch_touches(&batch, scene, *rect) {
+                        self.encode_batch(batch, scene, &mut quad_cursor, &mut path_tile_cursor, depth_scale)?;
+                    } else {
+                        // Depth values depend on the cursor position, so skipped
+                        // batches still advance it.
+                        match batch {
+                            PrimitiveBatch::Quads(range) => quad_cursor += range.len() as u32,
+                            PrimitiveBatch::Paths(range) => {
+                                path_tile_cursor += scene.paths[range]
+                                    .iter()
+                                    .map(PaintedPath::tile_count)
+                                    .sum::<usize>();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        unsafe { devices.device_context.RSSetState(&resources.rasterizer) };
+        self.discard_depth_buffer();
+        result
+    }
+
+    fn copy_to_swap_chain(&self, plan: crate::partial_redraw::CopyPlan) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let target = resources.render_target.as_ref().context("render target missing")?;
+        let (retained, _) = resources.retained.as_ref().context("retained target missing")?;
+        let context = &devices.device_context;
+        unsafe { context.OMSetRenderTargets(None, None) };
+        match plan {
+            crate::partial_redraw::CopyPlan::Full => unsafe { context.CopyResource(target, retained) },
+            crate::partial_redraw::CopyPlan::Rects(rects) => {
+                for rect in rects {
+                    let region = D3D11_BOX {
+                        left: rect[0],
+                        top: rect[1],
+                        front: 0,
+                        right: rect[2],
+                        bottom: rect[3],
+                        back: 1,
+                    };
+                    unsafe {
+                        context.CopySubresourceRegion(target, 0, rect[0], rect[1], 0, retained, 0, Some(&region))
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn present_rects(&mut self, rects: &[crate::partial_redraw::Rect]) -> Result<()> {
+        let mut regions: Vec<windows::Win32::Foundation::RECT> = rects
+            .iter()
+            .map(|r| windows::Win32::Foundation::RECT {
+                left: r[0] as i32,
+                top: r[1] as i32,
+                right: r[2] as i32,
+                bottom: r[3] as i32,
+            })
+            .collect();
+        let params = DXGI_PRESENT_PARAMETERS {
+            DirtyRectsCount: regions.len() as u32,
+            pDirtyRects: regions.as_mut_ptr(),
+            pScrollRect: std::ptr::null_mut(),
+            pScrollOffset: std::ptr::null_mut(),
+        };
+        let swap_chain = self
+            .resources
+            .as_ref()
+            .expect("resources missing")
+            .swap_chain
+            .as_ref()
+            .context("offscreen renderers have no swap chain to present rectangles")?;
+        let result = unsafe { swap_chain.Present1(0, DXGI_PRESENT(0), &params) };
+        result.ok().context("Presenting swap chain rectangles failed")
+    }
+
+    fn read_texture(&self, texture: &ID3D11Texture2D) -> Result<Vec<u8>> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let (width, height) = (desc.Width as usize, desc.Height as usize);
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            ..desc
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe {
+            devices
+                .device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))?
+        };
+        let staging = staging.context("staging texture")?;
+        let context = &devices.device_context;
+        unsafe { context.CopyResource(&staging, texture) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+        let mut pixels = vec![0u8; width * height * 4];
+        unsafe {
+            for row in 0..height {
+                std::ptr::copy_nonoverlapping(
+                    (mapped.pData as *const u8).add(row * mapped.RowPitch as usize),
+                    pixels.as_mut_ptr().add(row * width * 4),
+                    width * 4,
+                );
+            }
+            context.Unmap(&staging, 0);
+        }
+        Ok(pixels)
+    }
+
+    /// With `GPUI_PARTIAL_VERIFY=1`, compares the retained buffer against a full
+    /// re-render of the same scene and reports any pixel difference.
+    fn verify_partial(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> Result<()> {
+        let (retained, _) = self.ensure_retained()?;
+        let kept = self.read_texture(&retained)?;
+        let swap = {
+            let resources = self.resources.as_ref().context("resources missing")?;
+            let target = resources.render_target.clone().context("render target missing")?;
+            self.read_texture(&target)?
+        };
+        let (scratch, scratch_view) = {
+            let devices = self.devices.as_ref().context("devices missing")?;
+            let resources = self.resources.as_ref().context("resources missing")?;
+            let texture = create_retained_texture(
+                &devices.device,
+                resources.viewport.Width as u32,
+                resources.viewport.Height as u32,
+            )?;
+            let mut view = None;
+            unsafe {
+                devices
+                    .device
+                    .CreateRenderTargetView(&texture, None, Some(&mut view))?
+            };
+            (texture, view.context("scratch view")?)
+        };
+        self.with_render_target(scratch.clone(), scratch_view.clone(), |this| this.render(scene, clear_color(background_appearance)))?;
+        let full = self.read_texture(&scratch)?;
+        if std::env::var("GPUI_PARTIAL_VERIFY_TWICE").is_ok() {
+            self.with_render_target(scratch.clone(), scratch_view, |this| this.render(scene, clear_color(background_appearance)))?;
+            let again = self.read_texture(&scratch)?;
+            let (unstable, _) = crate::partial_redraw::compare_pixels(&full, &again);
+            if unstable > 0 {
+                let width = self.width as usize;
+                let at = full.chunks_exact(4).zip(again.chunks_exact(4)).position(|(a, b)| a != b).unwrap_or(0);
+                gpui::partial_redraw::note(format!("two full renders of one scene differ in {unstable} pixels, first at ({}, {})", at % width, at / width));
+            }
+        }
+        let (bad, worst) = crate::partial_redraw::compare_pixels(&kept, &full);
+        gpui::partial_redraw::count_checked(bad, worst, swap != kept);
+        if bad > 0 {
+            let width = self.width as usize;
+            if let Some(at) = kept.chunks_exact(4).zip(full.chunks_exact(4)).position(|(a, b)| a != b) {
+                gpui::partial_redraw::note(format!(
+                    "partial redraw mismatch at ({}, {}): partial {:?} full {:?}, damage {:?}",
+                    at % width,
+                    at / width,
+                    &kept[at * 4..at * 4 + 4],
+                    &full[at * 4..at * 4 + 4],
+                    crate::partial_redraw::pixel_rects(&scene.damage, self.width, self.height)
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Clear the render target to `clear_color` and encode every
@@ -526,60 +955,74 @@ impl D3D11Renderer {
                 .as_ref()
                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
 
-            // Quad shaders assign each quad its own depth.
-            // In every other batch type, the depth is fixed to the position of the quad cursor.
-            if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                self.set_viewport_depth_range(0.0, 1.0)?;
-            } else {
-                let depth = quad_depth(quad_cursor, depth_scale);
-                self.set_viewport_depth_range(depth, depth)?;
-            }
-
-            match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
-                PrimitiveBatch::Quads(range) => {
-                    quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
-                }
-                PrimitiveBatch::Paths(range) => {
-                    let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
-                }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // Native views are only composited on macOS.
-                PrimitiveBatch::NativeViews(_) => Ok(()),
-            }
-            .with_context(|| {
-                format!(
-                    "scene too large:\
-                    {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
-                    scene.paths.len(),
-                    scene.shadows.len(),
-                    scene.quads.len(),
-                    scene.underlines.len(),
-                    scene.monochrome_sprites.len(),
-                    scene.subpixel_sprites.len(),
-                    scene.polychrome_sprites.len(),
-                    scene.surfaces.len(),
-                )
-            })?;
+            self.encode_batch(batch, scene, &mut quad_cursor, &mut path_tile_cursor, depth_scale)
+                .with_context(|| {
+                    format!(
+                        "scene too large:\
+                        {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
+                        scene.paths.len(),
+                        scene.shadows.len(),
+                        scene.quads.len(),
+                        scene.underlines.len(),
+                        scene.monochrome_sprites.len(),
+                        scene.subpixel_sprites.len(),
+                        scene.polychrome_sprites.len(),
+                        scene.surfaces.len(),
+                    )
+                })?;
         }
         self.discard_depth_buffer();
         Ok(())
+    }
+
+    /// Encodes one primitive batch, assigning its depth and advancing the depth
+    /// cursors exactly as a full frame does. Shared by [`render`] and
+    /// [`render_rects`] so partial frames produce identical pixels.
+    fn encode_batch(
+        &mut self,
+        batch: PrimitiveBatch,
+        scene: &Scene,
+        quad_cursor: &mut u32,
+        path_tile_cursor: &mut usize,
+        depth_scale: f32,
+    ) -> Result<()> {
+        // Quad shaders assign each quad its own depth.
+        // In every other batch type, the depth is fixed to the position of the quad cursor.
+        if matches!(&batch, PrimitiveBatch::Quads(_)) {
+            self.set_viewport_depth_range(0.0, 1.0)?;
+        } else {
+            let depth = quad_depth(*quad_cursor, depth_scale);
+            self.set_viewport_depth_range(depth, depth)?;
+        }
+
+        match batch {
+            PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
+            PrimitiveBatch::Quads(range) => {
+                *quad_cursor += range.len() as u32;
+                self.draw_quads(range.start, range.len())
+            }
+            PrimitiveBatch::Paths(range) => {
+                let tiles_start = *path_tile_cursor;
+                *path_tile_cursor += scene.paths[range]
+                    .iter()
+                    .map(PaintedPath::tile_count)
+                    .sum::<usize>();
+                self.draw_paths(tiles_start..*path_tile_cursor)
+            }
+            PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
+            PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                self.draw_monochrome_sprites(texture_id, range.start, range.len())
+            }
+            PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                self.draw_subpixel_sprites(texture_id, range.start, range.len())
+            }
+            PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                self.draw_polychrome_sprites(texture_id, range.start, range.len())
+            }
+            PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+            // Native views are only composited on macOS.
+            PrimitiveBatch::NativeViews(_) => Ok(()),
+        }
     }
 
     /// Render `scene` to an offscreen CPU image **without presenting** so
@@ -714,6 +1157,7 @@ impl D3D11Renderer {
         }
         self.width = width;
         self.height = height;
+        self.forget_retained();
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -1067,6 +1511,9 @@ impl DirectXResources {
             depth_stencil_view,
             viewport,
         ) = create_resources(devices, swap_chain.as_ref(), width, height)?;
+        let rasterizer = create_rasterizer_state(&devices.device, false)?;
+        let scissor_rasterizer = create_rasterizer_state(&devices.device, true)?;
+        unsafe { devices.device_context.RSSetState(&rasterizer) };
 
         Ok(Self {
             swap_chain,
@@ -1074,6 +1521,9 @@ impl DirectXResources {
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
+            retained: None,
+            rasterizer,
+            scissor_rasterizer,
             viewport,
         })
     }
@@ -1096,6 +1546,7 @@ impl DirectXResources {
         self.render_target_view = render_target_view;
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
+        self.retained = None;
         self.viewport = viewport;
         Ok(())
     }
@@ -1218,7 +1669,7 @@ impl DirectXGlobalElements {
         };
 
         Ok(Self {
-            rasterizer: create_rasterizer_state(device)?,
+            rasterizer: create_rasterizer_state(device, false)?,
             global_params_buffer,
             batch_params_buffer,
             sampler,
@@ -1682,7 +2133,32 @@ fn create_depth_stencil_texture_and_view(
 }
 
 #[inline]
-fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
+fn create_retained_texture(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: RENDER_TARGET_FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let texture = unsafe {
+        let mut output = None;
+        device.CreateTexture2D(&desc, None, Some(&mut output))?;
+        output.context("retained texture")?
+    };
+    Ok(texture)
+}
+
+#[inline]
+fn create_rasterizer_state(device: &ID3D11Device, scissor: bool) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -1691,7 +2167,7 @@ fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerStat
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: true.into(),
-        ScissorEnable: false.into(),
+        ScissorEnable: scissor.into(),
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };

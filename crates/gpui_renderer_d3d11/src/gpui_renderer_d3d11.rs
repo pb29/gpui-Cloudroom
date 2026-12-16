@@ -6,6 +6,7 @@ mod directx_devices;
 mod directx_renderer;
 #[cfg(any(test, feature = "headless-renderer"))]
 mod headless;
+mod partial_redraw;
 
 use std::sync::{
     Arc,
