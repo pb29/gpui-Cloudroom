@@ -1444,6 +1444,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene) -> DrawOutcome;
     fn schedule_frame(&self) {}
+    /// Requests a frame at `at`, for content (animation slots) that needs a frame
+    /// at a deadline rather than immediately. Platforms without a deadline-aware
+    /// frame source fall back to [`schedule_frame`](Self::schedule_frame).
+    fn request_frame_at(&self, _at: std::time::Instant) {
+        self.schedule_frame();
+    }
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
 

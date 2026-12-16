@@ -27,7 +27,10 @@ pub extern crate subsecond;
 
 extern crate self as gpui;
 
+pub(crate) mod animation_slot;
 pub mod colors;
+pub mod frame_log;
+pub mod partial_redraw;
 pub mod prelude;
 pub mod profiler;
 

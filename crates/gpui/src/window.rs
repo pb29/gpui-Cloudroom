@@ -2160,11 +2160,18 @@ impl Window {
                             })
                             .log_err();
                     })
-                } else if should_present {
+                } else {
                     handle
                         .update(&mut cx, |_, window, cx| {
-                            window.advance_scene_animations(cx);
-                            draw_outcome = Some(window.present());
+                            let now = Instant::now();
+                            let stepped = window.animation_slot_due(now)
+                                && window.step_animation_slots(now);
+                            if stepped {
+                                crate::frame_log::mark("slot_done");
+                            } else if should_present {
+                                window.advance_scene_animations(cx);
+                                draw_outcome = Some(window.present());
+                            }
                         })
                         .with_context(|| {
                             format!("presenting frame for window {:?}", handle.window_id())
@@ -2180,6 +2187,8 @@ impl Window {
                             || window.needs_present.get()
                         {
                             window.platform_window.schedule_frame();
+                        } else if let Some(due) = window.next_animation_slot_due() {
+                            window.platform_window.request_frame_at(due);
                         }
                     })
                     .with_context(|| {
@@ -4028,6 +4037,7 @@ impl Window {
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
+        self.next_frame.scene.generation = crate::animation_slot::next_generation();
 
         // Prepaint predicts native-view blocking for hover while painting;
         // after scene finish, the kept scene copy decides event delivery.
@@ -4135,6 +4145,116 @@ impl Window {
             }
         }
         outcome
+    }
+
+    /// Paints a group of quads that belong to an animation slot: the quads are
+    /// recorded in the scene at reserved positions and the closure is kept, so a
+    /// due frame reruns the closure and replaces the quads in place — no element
+    /// tree rebuild, no layout, no paint — and presents them as damage rectangles.
+    /// Returns without recording anything when the slot would be empty or fully
+    /// clipped away.
+    #[allow(missing_docs)]
+    pub fn paint_animation_slot(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        interval: Duration,
+        paint: impl Fn(Bounds<Pixels>, Instant, &mut Vec<PaintQuad>) -> bool + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let scale = self.scale_factor();
+        let now = Instant::now();
+        let paint: crate::animation_slot::SlotPaint = Rc::new(paint);
+        let mut quads = Vec::new();
+        let keep = paint(bounds, now, &mut quads);
+        let own = crate::animation_slot::cover_bounds(bounds, scale);
+        let mask = ContentMask {
+            bounds: own.intersect(&self.snapped_content_mask().bounds),
+        };
+        let layer_bounds = mask.bounds;
+        if layer_bounds.is_empty() {
+            return;
+        }
+        let opacity = self.element_opacity();
+        let scene = &mut self.next_frame.scene;
+        let insert_start = scene.quads.len();
+        let ops_start = scene.paint_operations.len();
+        let mut order = 0;
+        for quad in &quads {
+            order = scene.push_slot_quad(crate::animation_slot::build_quad(
+                quad,
+                scale,
+                &mask,
+                opacity,
+                0,
+            ));
+        }
+        let mut slot = crate::animation_slot::AnimationSlot {
+            paint,
+            bounds,
+            scale,
+            mask,
+            opacity,
+            order,
+            insert_start,
+            count: quads.len(),
+            ops_start,
+            sorted_start: 0,
+            interval,
+            next_due: None,
+        };
+        slot.advance(now, keep);
+        scene.slots.push(slot);
+    }
+
+    pub(crate) fn next_animation_slot_due(&self) -> Option<Instant> {
+        crate::animation_slot::earliest_due(&self.rendered_frame.scene.slots)
+    }
+
+    pub(crate) fn animation_slot_due(&self, now: Instant) -> bool {
+        self.rendered_frame.scene.slots.iter().any(|slot| slot.is_due(now))
+    }
+
+    /// Reruns every due slot's closure, replaces its quads in place, and presents
+    /// the frame with the slots' damage rectangles. Returns false when nothing was
+    /// due or a slot's quad count changed (a full refresh was requested).
+    pub(crate) fn step_animation_slots(&mut self, now: Instant) -> bool {
+        let mut quads = Vec::new();
+        let mut damage = Vec::new();
+        let mut damage_order = crate::DrawOrder::MAX;
+        for index in 0..self.rendered_frame.scene.slots.len() {
+            let slot = &self.rendered_frame.scene.slots[index];
+            if !slot.is_due(now) {
+                continue;
+            }
+            quads.clear();
+            let keep = (slot.paint.clone())(slot.bounds, now, &mut quads);
+            let slot = &self.rendered_frame.scene.slots[index];
+            if quads.len() != slot.count {
+                crate::partial_redraw::count_slot_refresh();
+                self.refresh();
+                return false;
+            }
+            let built: Vec<Quad> = quads.iter().map(|quad| slot.build(quad)).collect();
+            damage.push(slot.damage());
+            damage_order = damage_order.min(slot.order);
+            for (offset, quad) in built.into_iter().enumerate() {
+                if !self.rendered_frame.scene.replace_slot_quad(index, offset, quad) {
+                    crate::partial_redraw::count_slot_refresh();
+                    self.refresh();
+                    return false;
+                }
+            }
+            self.rendered_frame.scene.slots[index].advance(now, keep);
+        }
+        if damage.is_empty() {
+            return false;
+        }
+        crate::partial_redraw::count_slot_frame();
+        self.rendered_frame.scene.damage = damage;
+        self.rendered_frame.scene.damage_order = damage_order;
+        self.present();
+        self.rendered_frame.scene.damage.clear();
+        true
     }
 
     /// Presents the most recently drawn frame if it hasn't been presented yet.

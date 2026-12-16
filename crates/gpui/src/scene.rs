@@ -92,6 +92,10 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
+    pub(crate) slots: Vec<crate::animation_slot::AnimationSlot>,
+    pub damage: Vec<Bounds<ScaledPixels>>,
+    pub damage_order: DrawOrder,
+    pub generation: u64,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
 }
@@ -111,8 +115,48 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.slots.clear();
+        self.damage.clear();
         self.native_views.clear();
         self.animations.clear();
+    }
+
+    /// Whether any animation slot asks for frames: the renderer redraws only the
+    /// damage rectangles of slot quads instead of the whole window when so.
+    pub fn has_animation_slots(&self) -> bool {
+        !self.slots.is_empty()
+    }
+
+    /// Assigns the animation slot's quads the z-order the bounds tree would give
+    /// them, and records them in `quads` and `paint_operations` so
+    /// [`Self::replace_slot_quad`] can swap them in place on a due frame without
+    /// touching anything else. Returns the assigned order.
+    pub(crate) fn push_slot_quad(&mut self, mut quad: Quad) -> DrawOrder {
+        quad.order = self
+            .primitive_bounds
+            .insert(quad.bounds, PrimitiveKind::Quad, PrimitiveKind::Quad);
+        self.quads.push(quad);
+        self.paint_operations
+            .push(PaintOperation::Primitive(Primitive::Quad(quad)));
+        quad.order
+    }
+
+    /// Replaces one of a slot's quads in place. Returns false when the scene no
+    /// longer matches the slot's reservation (a full refresh is then needed).
+    pub(crate) fn replace_slot_quad(&mut self, slot: usize, index: usize, quad: Quad) -> bool {
+        let Some(record) = self.slots.get(slot) else { return false };
+        if index >= record.count {
+            return false;
+        }
+        let (sorted, op) = (record.sorted_start + index, record.ops_start + index);
+        match (self.quads.get_mut(sorted), self.paint_operations.get_mut(op)) {
+            (Some(target), Some(PaintOperation::Primitive(Primitive::Quad(recorded)))) if target.order == quad.order => {
+                *target = quad;
+                *recorded = quad;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -414,6 +458,10 @@ impl Scene {
     }
 
     pub fn finish(&mut self) {
+        for index in 0..self.slots.len() {
+            let (order, insert_start) = (self.slots[index].order, self.slots[index].insert_start);
+            self.slots[index].sorted_start = crate::animation_slot::sorted_start(self.quads.iter().map(|quad| quad.order), order, insert_start);
+        }
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
         let keys = &mut Vec::new();
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
@@ -1304,6 +1352,12 @@ impl PaintedPath {
 
     pub fn tile_count(&self) -> usize {
         self.tiles.tiles().len()
+    }
+
+    /// The painted bounds of this path, in scene coordinates. Used by the Windows
+    /// renderer's partial redraw to decide whether a path touches a damage rect.
+    pub fn bounds(&self) -> Bounds<ScaledPixels> {
+        self.bounds
     }
 
     pub fn append_to(

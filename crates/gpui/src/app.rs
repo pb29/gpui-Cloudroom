@@ -1808,7 +1808,11 @@ impl App {
         })
     }
 
-    pub(crate) fn open_window_sync<V: 'static + Render>(
+    /// Opens a window synchronously, returning once the root view is built and the
+    /// window has drawn at least once. Unlike [`Self::open_window`], this does not
+    /// spawn a task; use it when the caller needs the handle right away (e.g. at app
+    /// startup) rather than awaiting it asynchronously.
+    pub fn open_window_sync<V: 'static + Render>(
         &mut self,
         options: crate::WindowOptions,
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
