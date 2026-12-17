@@ -726,10 +726,8 @@ impl D3D11Renderer {
 
         let result = (|| -> Result<()> {
             for rect in rects {
-                // The opaque-quad pass runs before every batch, as in a full frame.
-                if !scene.quads.is_empty() {
-                    self.draw_opaque_quads(scene.quads.len())?;
-                }
+                // Scissor before any draw: the opaque-quad pass is culled from the
+                // batch passes, so it must be clipped to this rect like everything else.
                 let scissor = windows::Win32::Foundation::RECT {
                     left: rect[0] as i32,
                     top: rect[1] as i32,
@@ -738,6 +736,9 @@ impl D3D11Renderer {
                 };
                 let devices = self.devices.as_ref().context("devices missing")?;
                 unsafe { devices.device_context.RSSetScissorRects(Some(&[scissor])) };
+                if !scene.quads.is_empty() {
+                    self.draw_opaque_quads(scene.quads.len())?;
+                }
 
                 let mut quad_cursor: u32 = 0;
                 let mut path_tile_cursor = 0;
