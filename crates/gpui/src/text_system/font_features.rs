@@ -88,15 +88,22 @@ impl FromStr for FontFeatureTag {
     }
 }
 
+
+impl From<&str> for FontFeatureTag {
+    fn from(tag: &str) -> Self {
+        tag.parse().expect("an OpenType feature tag is four ASCII letters or digits")
+    }
+}
+
 /// The OpenType features that can be configured for a given font.
 #[derive(Clone, Eq, PartialEq, Hash)]
-pub struct FontFeatures(Arc<[(FontFeatureTag, u32)]>);
+pub struct FontFeatures(pub Arc<Vec<(FontFeatureTag, u32)>>);
 
 impl Default for FontFeatures {
     /// Shares one empty list, since a default `TextStyle` is built many times per frame.
     fn default() -> Self {
-        static EMPTY: std::sync::LazyLock<Arc<[(FontFeatureTag, u32)]>> =
-            std::sync::LazyLock::new(|| Arc::new([]));
+        static EMPTY: std::sync::LazyLock<Arc<Vec<(FontFeatureTag, u32)>>> =
+            std::sync::LazyLock::new(|| Arc::new(Vec::new()));
         Self(EMPTY.clone())
     }
 }
@@ -104,7 +111,7 @@ impl Default for FontFeatures {
 impl FontFeatures {
     /// Sets each feature to its value, such as 0 to disable it and 1 to enable it.
     pub fn new(features: impl IntoIterator<Item = (FontFeatureTag, u32)>) -> Self {
-        Self(features.into_iter().collect())
+        Self(Arc::new(features.into_iter().collect::<Vec<_>>()))
     }
 
     /// Disables `calt`.
